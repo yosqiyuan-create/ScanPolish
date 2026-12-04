@@ -10,8 +10,10 @@ Usage:
                          [--color] [--bw] [--no-compare]
 """
 import argparse
+import datetime
 import io
 import sys
+import traceback
 from pathlib import Path
 
 import cv2
@@ -21,7 +23,7 @@ from PIL import Image
 
 APP_NAME = "ScanPolish"
 AUTHOR = "Urushihara"
-VERSION = "1.0"
+VERSION = "1.1"
 TITLE = f"{APP_NAME} by {AUTHOR} v{VERSION}"
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
@@ -330,12 +332,16 @@ def _eval_warp(coefs, x, y, W, H):
 
 
 def dewarp(img, gray, pic, orig_gray=None):
-    """Return (straightened image, description or None)."""
+    """Return (straightened image, description or None, params or None).
+
+    params = (coefs, med, W, H): a point y_in of the input moves to
+    y_out = y_in - (D(x, y_in) - med) in the output.
+    """
     H, W = gray.shape
     guides, kind = find_guides(gray, pic, orig_gray)
     coefs = fit_warp(guides, W, H)
     if not coefs:
-        return img, None
+        return img, None, None
     # Coarse grid, then upscale the map (fast and smooth)
     gw, gh = max(2, W // 4), max(2, H // 4)
     gx, gy = np.meshgrid(np.linspace(0, W - 1, gw, dtype=np.float32),
@@ -344,7 +350,7 @@ def dewarp(img, gray, pic, orig_gray=None):
     med = float(np.median(d0))          # whole-page vertical shift: ignore
     span = float(np.ptp(d0))
     if span < 1.5 or span > 0.08 * H:     # nothing to fix / implausible
-        return img, None
+        return img, None, None
     ysrc = gy.copy()
     for _ in range(3):
         d = _eval_warp(coefs, gx, ysrc, W, H) - med
@@ -354,11 +360,17 @@ def dewarp(img, gray, pic, orig_gray=None):
     fill = 255 if img.ndim == 2 else (255, 255, 255)
     out = cv2.remap(img, map_x, map_y, cv2.INTER_CUBIC,
                     borderMode=cv2.BORDER_CONSTANT, borderValue=fill)
-    return out, kind
+    return out, kind, (coefs, med, W, H)
 
 
 def trim_dark_border(img):
     """Cut away dark scanner background around the page, if any."""
+    out, _off = trim_dark_border_box(img)
+    return out
+
+
+def trim_dark_border_box(img):
+    """Same as trim_dark_border, also returns the (x0, y0) offset of the cut."""
     g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     # scanner mat = dark, smooth area that touches the image border
     sm = cv2.GaussianBlur(g, (0, 0), 3).astype(np.float32)
@@ -372,11 +384,11 @@ def trim_dark_border(img):
         if x == 0 or y == 0 or x + w >= W or y + h >= H:
             mat |= lab == i
     if not mat.any():
-        return img
+        return img, (0, 0)
     rows = mat.mean(axis=1) < 0.5
     cols = mat.mean(axis=0) < 0.5
     if not rows.any() or not cols.any():
-        return img
+        return img, (0, 0)
     def longest_run(mask):
         best, start, cur = (0, len(mask)), None, 0
         bl = 0
@@ -391,42 +403,81 @@ def trim_dark_border(img):
     y0, y1 = longest_run(rows)
     x0, x1 = longest_run(cols)
     if (y1 - y0) < 0.6 * g.shape[0] or (x1 - x0) < 0.6 * g.shape[1]:
-        return img
+        return img, (0, 0)
     m = int(0.004 * max(H, W)) + 2   # shave the thin dark edge line
     y0 = y0 + m if y0 > 0 else y0
     x0 = x0 + m if x0 > 0 else x0
     y1 = y1 - m if y1 < H else y1
     x1 = x1 - m if x1 < W else x1
-    return img[y0:y1, x0:x1]
+    return img[y0:y1, x0:x1], (x0, y0)
 
 
-def process_page(img, args):
+def process_page(img, args, with_geometry=False):
+    """Polish one page.
+
+    Returns (image, description), or with with_geometry=True
+    (image, description, geometry) where geometry tells how a point of the
+    input image moves to the output image (used to carry PDF text over).
+    """
     out, kind, pic = polish(img, args.strength, args.color, args.bw)
     note = ""
+    warp = None
     if not args.no_dewarp:
         g = out if out.ndim == 2 else cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         og = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        out, used = dewarp(out, g, pic, og)
+        out, used, warp = dewarp(out, g, pic, og)
         if used:
             note = f"・歪み補正（{used}）"
+    offset = (0, 0)
     if not args.no_trim:
-        out = trim_dark_border(out)
+        out, offset = trim_dark_border_box(out)
+    if with_geometry:
+        return out, kind + note, {"warp": warp, "offset": offset}
     return out, kind + note
+
+
+def map_point(x, y, geometry):
+    """Input-image pixel (x, y) -> output-image pixel, using process_page geometry."""
+    warp = geometry["warp"]
+    if warp is not None:
+        coefs, med, W, H = warp
+        d = _eval_warp(coefs, np.float32(x), np.float32(y), W, H)
+        y = y - (float(d) - med)
+    ox, oy = geometry["offset"]
+    return x - ox, y - oy
 
 
 # --------------------------------------------------------------------------
 # File handling
 # --------------------------------------------------------------------------
-def encode_jpeg(img, dpi=None, quality=92):
+def _to_pil(img):
     if img.ndim == 2:
-        pil = Image.fromarray(img, "L")
-    else:
-        pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        return Image.fromarray(img, "L")
+    return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+
+
+def encode_jpeg(img, dpi=None, quality=92):
     buf = io.BytesIO()
     kw = {"quality": quality, "optimize": True}
     if dpi:
         kw["dpi"] = dpi
-    pil.save(buf, "JPEG", **kw)
+    _to_pil(img).save(buf, "JPEG", **kw)
+    return buf.getvalue()
+
+
+def encode_image(img, suffix, dpi=None):
+    """Encode in the same format as the input file (by its extension)."""
+    ext = suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return encode_jpeg(img, dpi)
+    buf = io.BytesIO()
+    kw = {"dpi": dpi} if dpi else {}
+    if ext == ".png":
+        _to_pil(img).save(buf, "PNG", compress_level=6, **kw)       # lossless
+    elif ext in (".tif", ".tiff"):
+        _to_pil(img).save(buf, "TIFF", compression="tiff_lzw", **kw)  # lossless
+    else:
+        raise ValueError(f"対応していない形式です: {suffix}")
     return buf.getvalue()
 
 
@@ -454,9 +505,13 @@ def make_compare(before, after, path):
 
 
 def page_image(doc, page):
-    """Get the page as an image: use the embedded scan if it fills the page."""
+    """Get the page as an image: use the embedded scan if it fills the page.
+
+    Returns (image, to_pixel) where to_pixel(point) converts a PDF point of
+    the page (as given by text extraction) to a pixel of the image.
+    """
     imgs = page.get_images(full=True)
-    if len(imgs) == 1:
+    if len(imgs) == 1 and page.rotation == 0:
         xref = imgs[0][0]
         rects = page.get_image_rects(xref)
         if rects:
@@ -466,45 +521,165 @@ def page_image(doc, page):
                 arr = np.frombuffer(info["image"], np.uint8)
                 img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if img is not None:
-                    return img
-    pix = page.get_pixmap(dpi=300)
+                    ih, iw = img.shape[:2]
+                    sx, sy = iw / r.width, ih / r.height
+
+                    def to_pixel(p, r=r, sx=sx, sy=sy):
+                        return (p.x - r.x0) * sx, (p.y - r.y0) * sy
+                    return img, to_pixel
+    dpi = 300
+    pix = page.get_pixmap(dpi=dpi)
     arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
     if pix.n == 4:
-        return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-    if pix.n == 1:
-        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-    return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        img = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+    elif pix.n == 1:
+        img = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    else:
+        img = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    rot = page.rotation_matrix
+    k = dpi / 72.0
+
+    def to_pixel(p, rot=rot, k=k):
+        q = p * rot
+        return q.x * k, q.y * k
+    return img, to_pixel
 
 
-def process_jpg(path, out_dir, cmp_dir, args):
+_TEXT_FONT = None
+
+
+def carry_text(src_page, new_page, to_pixel, geometry, out_shape):
+    """Copy the text of the original page as invisible text onto the new page.
+
+    Returns (characters on the original page, characters placed).
+    """
+    global _TEXT_FONT
+    raw = src_page.get_text("rawdict")
+    chars = []
+    for block in raw.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block["lines"]:
+            d = line.get("dir", (1, 0))
+            for span in line["spans"]:
+                for ch in span.get("chars", []):
+                    if ch["c"].strip():
+                        chars.append((ch["c"], ch["origin"], span["size"], d))
+    if not chars:
+        return 0, 0
+    if _TEXT_FONT is None:
+        _TEXT_FONT = pymupdf.Font("japan")   # covers Japanese and Latin
+    oh, ow = out_shape[:2]
+    kx = new_page.rect.width / ow            # output pixel -> PDF point
+    ky = new_page.rect.height / oh
+    # size of 1 point of the original page in output points (for font size)
+    x0, y0 = to_pixel(pymupdf.Point(0, 0))
+    x1, y1 = to_pixel(pymupdf.Point(0, 10))
+    x2, y2 = to_pixel(pymupdf.Point(10, 0))
+    size_k = (np.hypot(x1 - x0, y1 - y0) / 10.0) * ky
+    # Keep the writing direction of each line (rotated pages, tategaki):
+    # insert_text(rotate=a) writes in direction (cos a, -sin a).
+    dirs = {0: (1, 0), 90: (0, -1), 180: (-1, 0), 270: (0, 1)}
+    tw = pymupdf.TextWriter(new_page.rect)    # fast path for normal direction
+    placed = 0
+    for c, origin, size, d in chars:
+        o = pymupdf.Point(origin)
+        px, py = to_pixel(o)
+        ex, ey = to_pixel(o + pymupdf.Point(d) * 5)
+        v = (ex - px, ey - py)
+        ang = max(dirs, key=lambda k: dirs[k][0] * v[0] + dirs[k][1] * v[1])
+        qx, qy = map_point(px, py, geometry)
+        x, y = qx * kx, qy * ky
+        if not (0 <= x <= new_page.rect.width and 0 <= y <= new_page.rect.height):
+            continue                          # cut away by trimming
+        fs = max(1.0, size * size_k)
+        if ang == 0:
+            tw.append((x, y), c, font=_TEXT_FONT, fontsize=fs)
+        else:
+            new_page.insert_text((x, y), c, fontname="japan", fontsize=fs,
+                                 rotate=ang, render_mode=3)
+        placed += 1
+    if placed:
+        tw.write_text(new_page, render_mode=3)    # 3 = invisible text
+    return len(chars), placed
+
+
+def process_image_file(path, out_dir, cmp_dir, args, log):
     img, dpi = read_image(path)
     if img is None:
-        print(f"  × 読み込めませんでした: {path.name}")
-        return
+        raise ValueError(f"画像を読み込めませんでした: {path.name}")
     out, kind = process_page(img, args)
-    out_path = out_dir / (path.stem + ".jpg")
-    out_path.write_bytes(encode_jpeg(out, dpi))
+    out_path = out_dir / (path.stem + path.suffix)   # same format and extension
+    out_path.write_bytes(encode_image(out, path.suffix, dpi))
     if cmp_dir:
         make_compare(img, out, cmp_dir / (path.stem + "_比較.jpg"))
     print(f"  ✓ {path.name}（{kind}ページ）")
 
 
-def process_pdf(path, out_dir, cmp_dir, args):
+def process_pdf(path, out_dir, cmp_dir, args, log):
     src = pymupdf.open(str(path))
     dst = pymupdf.open()
     total = len(src)
+    text_pages, lost_pages = 0, []
     for i, page in enumerate(src, 1):
-        img = page_image(src, page)
-        out, kind = process_page(img, args)
+        img, to_pixel = page_image(src, page)
+        out, kind, geometry = process_page(img, args, with_geometry=True)
         newp = dst.new_page(width=page.rect.width, height=page.rect.height)
         newp.insert_image(newp.rect, stream=encode_jpeg(out))
+        text_note = ""
+        try:
+            n_src, n_put = carry_text(page, newp, to_pixel, geometry, out.shape)
+            if n_src:
+                text_pages += 1
+                if n_put == 0:
+                    lost_pages.append(i)
+                    text_note = "・文字を引き継げませんでした"
+                else:
+                    text_note = "・文字を引き継ぎ"
+        except Exception:
+            lost_pages.append(i)
+            text_note = "・文字を引き継げませんでした"
+            log.add(path, traceback.format_exc(), f"{i} ページ目の文字の引き継ぎ")
         if cmp_dir and (i <= 5 or i % 20 == 0):
             make_compare(img, out, cmp_dir / f"{path.stem}_p{i:04d}_比較.jpg")
-        print(f"  ✓ {path.name}  {i}/{total} ページ（{kind}）", flush=True)
+        print(f"  ✓ {path.name}  {i}/{total} ページ（{kind}{text_note}）", flush=True)
     out_path = out_dir / (path.stem + ".pdf")
     dst.save(str(out_path), garbage=3, deflate=True)
     dst.close()
     src.close()
+    if text_pages:
+        print(f"  文字（テキスト）付きのページ：{text_pages} ページ")
+    if lost_pages:
+        nums = ", ".join(str(n) for n in lost_pages)
+        print(f"  ！ 文字を引き継げなかったページ：{nums}")
+
+
+class ErrorLog:
+    """Collect full error texts; write them to a text file in the app folder."""
+
+    def __init__(self, args):
+        self.path = None
+        self.args = args
+        self.count = 0
+
+    def add(self, target, text, where="処理"):
+        self.count += 1
+        if self.path is None:
+            folder = Path(__file__).resolve().parent
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.path = folder / f"エラー記録_{stamp}.txt"
+            with open(self.path, "w", encoding="utf-8") as fp:
+                fp.write(f"{TITLE} エラー記録\n")
+                fp.write(f"作成日時: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n")
+                fp.write(f"Python: {sys.version.split()[0]} / OS: {sys.platform}\n")
+                fp.write(f"設定: {vars(self.args)}\n")
+        with open(self.path, "a", encoding="utf-8") as fp:
+            fp.write("\n" + "=" * 60 + "\n")
+            fp.write(f"日時: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n")
+            fp.write(f"対象ファイル: {target}\n")
+            fp.write(f"場所: {where}\n")
+            fp.write("-" * 60 + "\n")
+            fp.write(text)
 
 
 def collect(inputs):
@@ -524,7 +699,7 @@ def collect(inputs):
 
 def main():
     ap = argparse.ArgumentParser(description=TITLE)
-    ap.add_argument("inputs", nargs="+", help="JPG/PDF file(s) or folder(s)")
+    ap.add_argument("inputs", nargs="+", help="JPG/PNG/TIFF/PDF file(s) or folder(s)")
     ap.add_argument("--strength", choices=STRENGTH.keys(), default="normal")
     ap.add_argument("--color", action="store_true", help="keep colour on text pages")
     ap.add_argument("--bw", action="store_true", help="black & white for text pages")
@@ -542,6 +717,7 @@ def main():
         print("処理するファイルがありません。")
         return 1
 
+    log = ErrorLog(args)
     label = {"weak": "弱", "normal": "標準", "strong": "強"}[args.strength]
     print(f"{len(files)} 個のファイルを処理します（補正の強さ：{label}）\n")
     for f in files:
@@ -553,13 +729,21 @@ def main():
             cmp_dir.mkdir(exist_ok=True)
         try:
             if f.suffix.lower() == ".pdf":
-                process_pdf(f, out_dir, cmp_dir, args)
+                process_pdf(f, out_dir, cmp_dir, args, log)
             elif f.suffix.lower() in IMG_EXT:
-                process_jpg(f, out_dir, cmp_dir, args)
-        except Exception as e:  # keep going with the next file
-            print(f"  × エラー: {f.name}: {e}")
+                process_image_file(f, out_dir, cmp_dir, args, log)
+            else:
+                raise ValueError(f"対応していない形式です: {f.name}")
+        except Exception:  # show the full text, then go on with the next file
+            text = traceback.format_exc()
+            print(f"  × エラー: {f.name}")
+            print(text, flush=True)
+            log.add(f, text)
 
     print("\n完了しました。")
+    if log.path:
+        print(f"！ エラーが {log.count} 件ありました。エラーの全文はこのファイルに残しました：")
+        print(f"   {log.path}")
     if args.notify and sys.platform == "darwin":
         import subprocess
         subprocess.run(["osascript", "-e",

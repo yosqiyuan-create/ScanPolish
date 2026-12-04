@@ -1,4 +1,4 @@
-property appTitle : "ScanPolish by Urushihara v1.0"
+property appTitle : "ScanPolish by Urushihara v1.1"
 
 on run
 	set c to button returned of (display dialog "補正するものを選んでください。" & return & return & "（このアイコンに PDF / JPG やフォルダをドラッグしても使えます）" with title appTitle buttons {"キャンセル", "フォルダを選ぶ", "ファイルを選ぶ"} default button 3 cancel button 1)
