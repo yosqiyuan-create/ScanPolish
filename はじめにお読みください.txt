@@ -1,0 +1,14 @@
+ScanPolish by Urushihara v1.0
+
+【中身】
+- ScanPolish_setup.sh … インストーラー（これ1つで全部入ります）
+- scanpolish.py      … 補正プログラム本体
+- app.applescript    … デスクトップのアイコン（ドラッグ＆ドロップ）の元
+
+【インストール】
+ターミナルで次を実行（zipを「ダウンロード」で解凍した場合）：
+bash ~/Downloads/ScanPolish/ScanPolish_setup.sh
+
+【使い方】
+デスクトップの「ScanPolish」アイコンに PDF / JPG / フォルダをドラッグ。
+仕上がりは元のファイルと同じ場所の「ScanPolish_仕上げ済み」フォルダに入ります。
